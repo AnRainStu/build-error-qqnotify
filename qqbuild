@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Run a command and notify a QQ bot if it fails."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from urllib.parse import urlparse
+
+API = "https://api.bot.qq.com"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "qq-build-notify"
+CONFIG_FILE = CONFIG_DIR / "config.env"
+LEGACY_CONFIG_FILE = Path.home() / ".config" / "uwu-qq-notify" / "config.env"
+OPENID_FILE = CONFIG_DIR / "user_openid"
+INTENT_GROUP_AND_C2C = 1 << 25
+
+
+def config_file() -> Path:
+    override = os.environ.get("QQ_BUILD_NOTIFY_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    if CONFIG_FILE.exists() or not LEGACY_CONFIG_FILE.exists():
+        return CONFIG_FILE
+    return LEGACY_CONFIG_FILE
+
+
+def settings() -> dict[str, str]:
+    result: dict[str, str] = {}
+    path = config_file()
+    if path.exists():
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:]
+            key, separator, value = line.partition("=")
+            if separator:
+                result[key.strip()] = value.strip().strip("\"'")
+    for key in ("QQ_APP_ID", "QQ_APP_SECRET", "QQ_USER_OPENID"):
+        if os.environ.get(key):
+            result[key] = os.environ[key]
+    return result
+
+
+def require(value: str | None, name: str) -> str:
+    if not value:
+        raise SystemExit(f"缺少 {name}，请运行 qqbuild setup 或配置 {config_file()}")
+    return value
+
+
+def request_json(url: str, *, method: str = "GET", body: dict | None = None,
+                 headers: dict[str, str] | None = None) -> dict:
+    data = None
+    request_headers = headers or {}
+    if body is not None:
+        data = json.dumps(body).encode()
+        request_headers = {**request_headers, "Content-Type": "application/json"}
+    request = urllib.request.Request(url, data=data, method=method, headers=request_headers)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.load(response)
+
+
+def access_token(app_id: str, app_secret: str) -> str:
+    response = request_json(
+        f"{API}/app/getAppAccessToken",
+        method="POST",
+        body={"appId": app_id, "clientSecret": app_secret},
+    )
+    if not response.get("access_token"):
+        raise RuntimeError(f"获取 QQ access_token 失败: {response}")
+    return response["access_token"]
+
+
+class WebSocket:
+    """Small RFC 6455 client for QQ Gateway; no third-party dependency required."""
+
+    def __init__(self, url: str):
+        parsed = urlparse(url)
+        if parsed.scheme not in ("ws", "wss") or not parsed.hostname:
+            raise ValueError(f"不支持的 Gateway 地址: {url}")
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += f"?{parsed.query}"
+        raw = socket.create_connection((parsed.hostname, port), timeout=20)
+        if parsed.scheme == "wss":
+            context = ssl.create_default_context()
+            raw = context.wrap_socket(raw, server_hostname=parsed.hostname)
+        self.sock = raw
+        self.buffer = bytearray()
+        self.send_lock = threading.Lock()
+        key = base64.b64encode(secrets.token_bytes(16)).decode()
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode()
+        self.sock.sendall(request)
+        response = self._read_until(b"\r\n\r\n").decode("latin1")
+        if " 101 " not in response:
+            raise ConnectionError(f"Gateway WebSocket 握手失败: {response.splitlines()[0]}")
+        expected = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        ).decode()
+        if f"sec-websocket-accept: {expected}".lower() not in response.lower():
+            raise ConnectionError("Gateway WebSocket 握手校验失败")
+
+    def _read_until(self, marker: bytes) -> bytes:
+        while marker not in self.buffer:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("Gateway 连接已关闭")
+            self.buffer.extend(chunk)
+        end = self.buffer.index(marker) + len(marker)
+        result = bytes(self.buffer[:end])
+        del self.buffer[:end]
+        return result
+
+    def _read_exact(self, size: int) -> bytes:
+        while len(self.buffer) < size:
+            chunk = self.sock.recv(size - len(self.buffer))
+            if not chunk:
+                raise ConnectionError("Gateway 连接已关闭")
+            self.buffer.extend(chunk)
+        result = bytes(self.buffer[:size])
+        del self.buffer[:size]
+        return result
+
+    def send(self, payload: dict) -> None:
+        data = json.dumps(payload, separators=(",", ":")).encode()
+        mask = secrets.token_bytes(4)
+        size = len(data)
+        if size < 126:
+            header = bytes((0x81, 0x80 | size))
+        elif size < 65536:
+            header = bytes((0x81, 0x80 | 126)) + size.to_bytes(2, "big")
+        else:
+            header = bytes((0x81, 0x80 | 127)) + size.to_bytes(8, "big")
+        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
+        with self.send_lock:
+            self.sock.sendall(header + mask + masked)
+
+    def receive(self) -> dict:
+        fragments = bytearray()
+        while True:
+            first, second = self._read_exact(2)
+            final = bool(first & 0x80)
+            opcode = first & 0x0F
+            masked = bool(second & 0x80)
+            size = second & 0x7F
+            if size == 126:
+                size = int.from_bytes(self._read_exact(2), "big")
+            elif size == 127:
+                size = int.from_bytes(self._read_exact(8), "big")
+            mask = self._read_exact(4) if masked else b""
+            data = bytearray(self._read_exact(size))
+            if masked:
+                for index in range(size):
+                    data[index] ^= mask[index % 4]
+            if opcode == 0x9:
+                self._send_control(0xA, data)
+                continue
+            if opcode == 0x8:
+                raise ConnectionError("Gateway 连接已关闭")
+            if opcode == 0xA:
+                continue
+            if opcode == 0x1 or opcode == 0x0:
+                fragments.extend(data)
+                if final:
+                    return json.loads(fragments.decode())
+
+    def _send_control(self, opcode: int, data: bytearray) -> None:
+        mask = secrets.token_bytes(4)
+        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
+        with self.send_lock:
+            self.sock.sendall(bytes((0x80 | opcode, 0x80 | len(data))) + mask + masked)
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class Gateway:
+    def __init__(self, token: str):
+        self.token = token
+        self.ws: WebSocket | None = None
+        self.seq: int | None = None
+        self.user_openid = ""
+        self.ready = threading.Event()
+        self.message = threading.Event()
+        self.stop = threading.Event()
+
+    def start(self) -> None:
+        response = request_json(
+            f"{API}/gateway",
+            headers={"Authorization": f"QQBot {self.token}"},
+        )
+        self.ws = WebSocket(response["url"])
+        hello = self.ws.receive()
+        if hello.get("op") != 10:
+            raise RuntimeError(f"QQ Gateway 未返回 Hello: {hello}")
+        interval = hello["d"]["heartbeat_interval"] / 1000
+        self.ws.send({
+            "op": 2,
+            "d": {
+                "token": f"QQBot {self.token}",
+                "intents": INTENT_GROUP_AND_C2C,
+                "shard": [0, 1],
+                "properties": {"$os": "linux", "$browser": "qq-build-notify", "$device": "qq-build-notify"},
+            },
+        })
+        threading.Thread(target=self._loop, args=(interval,), daemon=True).start()
+        if not self.ready.wait(15):
+            raise RuntimeError("QQ Gateway 登录超时，请检查 C2C 事件权限")
+
+    def _loop(self, interval: float) -> None:
+        next_heartbeat = time.monotonic() + interval
+        assert self.ws is not None
+        while not self.stop.is_set():
+            wait = max(0.0, min(1.0, next_heartbeat - time.monotonic()))
+            readable, _, _ = select.select([self.ws.sock], [], [], wait)
+            if not readable:
+                if time.monotonic() >= next_heartbeat:
+                    self.ws.send({"op": 1, "d": self.seq})
+                    next_heartbeat = time.monotonic() + interval
+                continue
+            try:
+                event = self.ws.receive()
+            except (ConnectionError, OSError):
+                return
+            if event.get("s") is not None:
+                self.seq = event["s"]
+            if event.get("op") != 0:
+                continue
+            if event.get("t") == "READY":
+                self.ready.set()
+            elif event.get("t") == "C2C_MESSAGE_CREATE":
+                author = event.get("d", {}).get("author", {})
+                self.user_openid = author.get("user_openid") or author.get("id", "")
+                self.message.set()
+
+    def close(self) -> None:
+        self.stop.set()
+        if self.ws:
+            self.ws.close()
+
+
+def save_openid(openid: str) -> None:
+    path = config_file()
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    replaced = False
+    for index, line in enumerate(lines):
+        if line.strip().startswith("QQ_USER_OPENID="):
+            lines[index] = f"QQ_USER_OPENID={openid}"
+            replaced = True
+    if not replaced:
+        lines.append(f"QQ_USER_OPENID={openid}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def send_message(token: str, openid: str, content: str) -> None:
+    response = request_json(
+        f"{API}/v2/users/{openid}/messages",
+        method="POST",
+        headers={"Authorization": f"QQBot {token}"},
+        body={"msg_type": 0, "content": content},
+    )
+    if response.get("err_code") or response.get("code"):
+        raise RuntimeError(f"发送 QQ 通知失败: {response}")
+
+
+def setup() -> int:
+    values = settings()
+    token = access_token(require(values.get("QQ_APP_ID"), "QQ_APP_ID"),
+                         require(values.get("QQ_APP_SECRET"), "QQ_APP_SECRET"))
+    gateway = Gateway(token)
+    try:
+        gateway.start()
+        print("已连接 QQ Gateway，请现在给机器人发送 ping（等待最多 5 分钟）…", flush=True)
+        if not gateway.message.wait(300):
+            raise RuntimeError("没有收到 C2C 消息，请检查机器人权限和测试用户设置")
+        save_openid(gateway.user_openid)
+        print(f"用户 OpenID 已保存到 {config_file()}")
+        return 0
+    finally:
+        gateway.close()
+
+
+def run(command: list[str]) -> int:
+    values = settings()
+    app_id = require(values.get("QQ_APP_ID"), "QQ_APP_ID")
+    app_secret = require(values.get("QQ_APP_SECRET"), "QQ_APP_SECRET")
+    token = access_token(app_id, app_secret)
+    gateway = Gateway(token)
+    try:
+        gateway.start()
+        result = subprocess.run(command)
+        if result.returncode == 0:
+            return 0
+        openid = values.get("QQ_USER_OPENID")
+        if not openid and OPENID_FILE.exists():
+            openid = OPENID_FILE.read_text(encoding="utf-8").strip()
+        if not openid:
+            print("编译失败，但没有 QQ_USER_OPENID，未发送通知", file=sys.stderr)
+            return result.returncode
+        send_message(
+            token,
+            openid,
+            f"uwuAOSP 编译失败\n退出码：{result.returncode}\n命令：{' '.join(command)}",
+        )
+        print("编译失败通知已发送到 QQ", file=sys.stderr)
+        return result.returncode
+    finally:
+        gateway.close()
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print("用法：qqbuild setup | qqbuild <命令> [参数…]")
+        return 0 if argv else 2
+    if argv[0] == "setup":
+        return setup()
+    return run(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

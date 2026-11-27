@@ -18,6 +18,34 @@ export PATH="$HOME/.local/bin:$PATH"
 
 安装脚本会安装 fish 集成，并提供 bash/zsh 集成。它们让 `qqbuild` 在当前 Shell 中执行 ROM 的 `mka`、`m`、`brunch` 等函数，而不是把命令交给一个看不到 `envsetup.sh` 状态的子 Shell。
 
+### 常驻 QQ 监听（推荐）
+
+默认情况下，失败通知会临时连接 QQ Gateway。也可以启动一个常驻监听，避免每次编译重新连接：
+
+```bash
+systemctl --user enable --now qqbuild-listener.service
+```
+
+常驻监听会：
+
+- 保持一个 QQ Gateway 连接；
+- 持续接收 C2C 消息；
+- 收到你的 `ping` 后自动保存用户 OpenID；
+- 通过本机权限为 `600` 的 Unix socket 接收编译失败通知。
+
+查看状态和日志：
+
+```bash
+systemctl --user status qqbuild-listener.service
+journalctl --user -u qqbuild-listener.service -f
+```
+
+停止监听：
+
+```bash
+systemctl --user disable --now qqbuild-listener.service
+```
+
 当前 fish 会话执行：
 
 ```fish
@@ -47,13 +75,15 @@ QQ_APP_ID=你的AppID
 QQ_APP_SECRET=你的AppSecret
 ```
 
-执行：
+首次执行：
 
 ```bash
 qqbuild setup
 ```
 
 看到提示后，给机器人发送一次 `ping`。程序会自动保存你的用户 OpenID。
+
+如果已经启用常驻监听，也可以直接给机器人发送 `ping`，监听器会自动保存 OpenID。
 
 ## 使用
 

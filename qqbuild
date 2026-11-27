@@ -25,6 +25,7 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 CONFIG_FILE = CONFIG_DIR / "config.env"
 LEGACY_CONFIG_FILE = Path.home() / ".config" / "uwu-qq-notify" / "config.env"
 OPENID_FILE = CONFIG_DIR / "user_openid"
+SOCKET_FILE = CONFIG_DIR / "notify.sock"
 INTENT_GROUP_AND_C2C = 1 << 25
 
 
@@ -256,6 +257,8 @@ class Gateway:
             elif event.get("t") == "C2C_MESSAGE_CREATE":
                 author = event.get("d", {}).get("author", {})
                 self.user_openid = author.get("user_openid") or author.get("id", "")
+                if self.user_openid:
+                    save_openid(self.user_openid)
                 self.message.set()
 
     def close(self) -> None:
@@ -290,7 +293,7 @@ def send_message(token: str, openid: str, content: str) -> None:
         raise RuntimeError(f"发送 QQ 通知失败: {response}")
 
 
-def notify_failure(status: int, command: list[str]) -> int:
+def _notify_failure_direct(status: int, command: list[str]) -> int:
     if status == 0:
         return 0
     values = settings()
@@ -315,6 +318,82 @@ def notify_failure(status: int, command: list[str]) -> int:
         return 0
     finally:
         gateway.close()
+
+
+def notify_failure(status: int, command: list[str]) -> int:
+    if status == 0:
+        return 0
+    if SOCKET_FILE.exists():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(20)
+                client.connect(str(SOCKET_FILE))
+                client.sendall(json.dumps({
+                    "status": status,
+                    "command": command,
+                }).encode() + b"\n")
+                response = json.loads(client.makefile("rb").readline())
+            if response.get("ok"):
+                print("编译失败通知已发送到 QQ", file=sys.stderr)
+                return 0
+            print(f"常驻 QQ 监听通知失败：{response.get('error', response)}", file=sys.stderr)
+        except (OSError, json.JSONDecodeError) as error:
+            print(f"常驻 QQ 监听不可用：{error}，改用临时连接", file=sys.stderr)
+    return _notify_failure_direct(status, command)
+
+
+def listen() -> int:
+    values = settings()
+    app_id = require(values.get("QQ_APP_ID"), "QQ_APP_ID")
+    app_secret = require(values.get("QQ_APP_SECRET"), "QQ_APP_SECRET")
+    token = access_token(app_id, app_secret)
+    gateway = Gateway(token)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            SOCKET_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        server.bind(str(SOCKET_FILE))
+        os.chmod(SOCKET_FILE, 0o600)
+        server.listen(8)
+        server.settimeout(1)
+        gateway.start()
+        print(f"QQ 常驻监听已启动：{SOCKET_FILE}", flush=True)
+        while True:
+            try:
+                client, _ = server.accept()
+            except TimeoutError:
+                continue
+            with client:
+                try:
+                    request = json.loads(client.makefile("rb").readline())
+                    status = int(request["status"])
+                    command = [str(item) for item in request["command"]]
+                    if status:
+                        openid = settings().get("QQ_USER_OPENID")
+                        if not openid and OPENID_FILE.exists():
+                            openid = OPENID_FILE.read_text(encoding="utf-8").strip()
+                        if not openid:
+                            raise RuntimeError("没有 QQ_USER_OPENID，请给机器人发送 ping")
+                        send_message(
+                            token,
+                            openid,
+                            f"编译失败\n退出码：{status}\n命令：{' '.join(command)}",
+                        )
+                    client.sendall(b'{"ok":true}\n')
+                except Exception as error:
+                    client.sendall(json.dumps({"ok": False, "error": str(error)}).encode() + b"\n")
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        gateway.close()
+        server.close()
+        try:
+            SOCKET_FILE.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def setup() -> int:
@@ -374,6 +453,8 @@ def main(argv: list[str]) -> int:
         return 0 if argv else 2
     if argv[0] == "setup":
         return setup()
+    if argv[0] == "listen":
+        return listen()
     if argv[0] == "--notify":
         if len(argv) < 3 or argv[2] != "--":
             raise SystemExit("内部用法：qqbuild --notify EXIT_STATUS -- COMMAND [ARGS…]")

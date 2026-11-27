@@ -290,6 +290,33 @@ def send_message(token: str, openid: str, content: str) -> None:
         raise RuntimeError(f"发送 QQ 通知失败: {response}")
 
 
+def notify_failure(status: int, command: list[str]) -> int:
+    if status == 0:
+        return 0
+    values = settings()
+    app_id = require(values.get("QQ_APP_ID"), "QQ_APP_ID")
+    app_secret = require(values.get("QQ_APP_SECRET"), "QQ_APP_SECRET")
+    token = access_token(app_id, app_secret)
+    gateway = Gateway(token)
+    try:
+        gateway.start()
+        openid = values.get("QQ_USER_OPENID")
+        if not openid and OPENID_FILE.exists():
+            openid = OPENID_FILE.read_text(encoding="utf-8").strip()
+        if not openid:
+            print("编译失败，但没有 QQ_USER_OPENID，未发送通知", file=sys.stderr)
+            return 0
+        send_message(
+            token,
+            openid,
+            f"编译失败\n退出码：{status}\n命令：{' '.join(command)}",
+        )
+        print("编译失败通知已发送到 QQ", file=sys.stderr)
+        return 0
+    finally:
+        gateway.close()
+
+
 def setup() -> int:
     values = settings()
     token = access_token(require(values.get("QQ_APP_ID"), "QQ_APP_ID"),
@@ -347,6 +374,10 @@ def main(argv: list[str]) -> int:
         return 0 if argv else 2
     if argv[0] == "setup":
         return setup()
+    if argv[0] == "--notify":
+        if len(argv) < 3 or argv[2] != "--":
+            raise SystemExit("内部用法：qqbuild --notify EXIT_STATUS -- COMMAND [ARGS…]")
+        return notify_failure(int(argv[1]), argv[3:])
     return run(argv)
 
 

@@ -6,6 +6,9 @@ bin_dir="${HOME}/.local/bin"
 mkdir -p "$bin_dir"
 chmod 755 "$project_dir/qqbuild"
 ln -sfn "$project_dir/qqbuild" "$bin_dir/qqbuild"
+mkdir -p "${HOME}/.config/fish/functions" "${HOME}/.config/qq-build-notify"
+cp "$project_dir/shell/qqbuild.fish" "${HOME}/.config/fish/functions/qqbuild.fish"
+cp "$project_dir/shell/qqbuild.bash" "${HOME}/.config/qq-build-notify/qqbuild.bash"
 
 case ":${PATH}:" in
   *":${bin_dir}:"*) ;;
@@ -13,3 +16,5 @@ case ":${PATH}:" in
        "export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
 esac
 printf '%s\n' "现在可运行：qqbuild --help"
+printf '%s\n' "fish 新终端会自动加载集成；当前 fish 请执行：source ~/.config/fish/functions/qqbuild.fish"
+printf '%s\n' "bash/zsh 请执行：source ~/.config/qq-build-notify/qqbuild.bash"

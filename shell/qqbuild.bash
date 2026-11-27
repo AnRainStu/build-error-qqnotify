@@ -1,12 +1,20 @@
 qqbuild() {
-    if [[ $# -eq 0 || "$1" == "setup" || "$1" == "-h" || "$1" == "--help" ]]; then
-        command qqbuild "$@"
+    if [[ $# -eq 0 ]]; then
+        command qqbuild
         return $?
     fi
 
-    local build_status
-    "$@"
+    case "$1" in
+        setup|listen|-h|--help)
+            command qqbuild "$@"
+            return $?
+            ;;
+    esac
+
+    local commandline build_status
+    printf -v commandline '%q ' "$@"
+    eval "$commandline"
     build_status=$?
-    command qqbuild --notify "$build_status" -- "$@"
+    command qqbuild --notify "$build_status" -- "$@" >/dev/null 2>&1
     return "$build_status"
 }

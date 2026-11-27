@@ -16,7 +16,7 @@ cd ~/qq-build-notify
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-安装脚本会安装 fish 集成，并提供 bash/zsh 集成。它们让 `qqbuild` 在当前 Shell 中执行 ROM 的 `mka`、`m`、`brunch` 等函数，而不是把命令交给一个看不到 `envsetup.sh` 状态的子 Shell。
+安装脚本会安装 fish、bash、zsh 集成。它们是当前 Shell 的轻量包装函数：编译命令仍在当前 Shell 中执行，结束后只把退出状态交给旁路 QQ 监听器。
 
 ### 常驻 QQ 监听（推荐）
 
@@ -57,6 +57,15 @@ bash/zsh 会话执行：
 ```bash
 source ~/.config/qq-build-notify/qqbuild.bash
 ```
+
+之后只需在命令前加 `qqbuild`：
+
+```bash
+source build/envsetup.sh
+qqbuild mka bacon
+```
+
+支持任意 ROM 构建命令，不限于 `m`、`mka`、`mm`、`mmm`、`brunch`、`breakfast`、`make`、`ninja`、`uni`。
 
 ## 配置 QQ 机器人
 

@@ -5,7 +5,7 @@ function qqbuild
     end
 
     switch $argv[1]
-        case setup '-h' '--help'
+        case setup listen '-h' '--help'
             command qqbuild $argv
             return $status
     end
@@ -13,6 +13,6 @@ function qqbuild
     set -l escaped (string escape -- $argv)
     eval (string join ' ' -- $escaped)
     set -l build_status $status
-    command qqbuild --notify $build_status -- $argv
+    command qqbuild --notify $build_status -- $argv >/dev/null 2>&1
     return $build_status
 end

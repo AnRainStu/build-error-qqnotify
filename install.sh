@@ -12,6 +12,12 @@ cp "$project_dir/shell/qqbuild.fish" "${HOME}/.config/fish/functions/qqbuild.fis
 cp "$project_dir/shell/qqbuild.bash" "${HOME}/.config/qq-build-notify/qqbuild.bash"
 cp "$project_dir/qqbuild-listener.service" \
   "${HOME}/.config/systemd/user/qqbuild-listener.service"
+for shell_rc in "${HOME}/.bashrc" "${HOME}/.zshrc"; do
+  touch "$shell_rc"
+  if ! grep -Fqx 'source "$HOME/.config/qq-build-notify/qqbuild.bash"' "$shell_rc"; then
+    printf '\n# qq-build-notify\nsource "$HOME/.config/qq-build-notify/qqbuild.bash"\n' >> "$shell_rc"
+  fi
+done
 
 case ":${PATH}:" in
   *":${bin_dir}:"*) ;;
@@ -20,5 +26,5 @@ case ":${PATH}:" in
 esac
 printf '%s\n' "现在可运行：qqbuild --help"
 printf '%s\n' "fish 新终端会自动加载集成；当前 fish 请执行：source ~/.config/fish/functions/qqbuild.fish"
-printf '%s\n' "bash/zsh 请执行：source ~/.config/qq-build-notify/qqbuild.bash"
+printf '%s\n' "bash/zsh 新终端会自动加载集成；当前终端请执行：source ~/.config/qq-build-notify/qqbuild.bash"
 printf '%s\n' "常驻监听：systemctl --user enable --now qqbuild-listener.service"

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import shlex
 import socket
 import ssl
 import subprocess
@@ -314,7 +315,13 @@ def run(command: list[str]) -> int:
     gateway = Gateway(token)
     try:
         gateway.start()
-        result = subprocess.run(command)
+        shell = os.environ.get("SHELL", "/bin/sh")
+        shell_name = Path(shell).name
+        if shell_name in {"bash", "zsh"}:
+            shell_command = [shell, "-lic", shlex.join(command)]
+        else:
+            shell_command = [shell, "-c", shlex.join(command)]
+        result = subprocess.run(shell_command)
         if result.returncode == 0:
             return 0
         openid = values.get("QQ_USER_OPENID")

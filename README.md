@@ -50,6 +50,7 @@ qqbuild uni otapackage --sign-keys ~/.android-certs
 ```
 
 命令成功时保持原样退出；命令失败时，QQ 机器人会发送退出码和命令，并保留原退出码。
+命令通过交互登录 Shell 执行，因此兼容 ROM 构建环境中的 `uni`、`m`、`brunch`、alias 和 Shell 函数，也会正常展开 `~`。
 
 ## 安全
 

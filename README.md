@@ -46,13 +46,13 @@ journalctl --user -u qqbuild-listener.service -f
 systemctl --user disable --now qqbuild-listener.service
 ```
 
-当前 fish 会话执行：
+如果当前终端是 fish（`echo $SHELL` 显示 `/bin/fish`），只执行：
 
 ```fish
 source ~/.config/fish/functions/qqbuild.fish
 ```
 
-bash/zsh 会话执行：
+不要在 fish 中 source `qqbuild.bash`。如果当前终端是 bash/zsh，才执行：
 
 ```bash
 source ~/.config/qq-build-notify/qqbuild.bash
@@ -61,6 +61,7 @@ source ~/.config/qq-build-notify/qqbuild.bash
 之后只需在命令前加 `qqbuild`：
 
 ```bash
+cd /path/to/rom
 source build/envsetup.sh
 qqbuild mka bacon
 ```
